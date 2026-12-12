@@ -7,14 +7,17 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -22,6 +25,7 @@ import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -34,6 +38,7 @@ import android.widget.Toast;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 
+import java.io.File;
 import java.net.URLDecoder;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -49,6 +54,7 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 4001;
     private static final String PREFS = "phonechat";
     private static final String KEY_URL = "url";
+    private static final String KEY_RECOVERING = "recovering_once";
     private static final int BG = Color.parseColor("#0b1220");
 
     private SharedPreferences prefs;
@@ -63,6 +69,28 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
+        // A corrupted WebView data store is the classic cause of "the app
+        // never opens again unless I clear its storage". If building the UI
+        // throws, wipe just the WebView's own cache/cookies once and retry -
+        // this is exactly what "clear app data" does, but automatic and
+        // without losing the saved connection link.
+        try {
+            buildUi();
+        } catch (Throwable t) {
+            if (!prefs.getBoolean(KEY_RECOVERING, false)) {
+                prefs.edit().putBoolean(KEY_RECOVERING, true).apply();
+                wipeWebViewData();
+                buildUi();
+            } else {
+                throw t;
+            }
+        }
+        // Reaching here means startup succeeded: clear the recovery flag so
+        // a future, unrelated crash can still trigger one auto-recovery.
+        prefs.edit().putBoolean(KEY_RECOVERING, false).apply();
+    }
+
+    private void buildUi() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         web = buildWebView();
@@ -79,6 +107,28 @@ public class MainActivity extends Activity {
         } else {
             open(saved);
         }
+    }
+
+    private void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRecursive(k);
+        }
+        f.delete();
+    }
+
+    /** Wipes only the WebView's own storage (cookies, cache, local/IndexedDB),
+     *  never the saved connection link or app preferences. */
+    private void wipeWebViewData() {
+        try { WebStorage.getInstance().deleteAllData(); } catch (Throwable ignored) { }
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.removeAllCookies(null);
+            cm.flush();
+        } catch (Throwable ignored) { }
+        try { deleteRecursive(new File(getApplicationInfo().dataDir, "app_webview")); } catch (Throwable ignored) { }
+        try { deleteRecursive(getCacheDir()); } catch (Throwable ignored) { }
     }
 
     // ------------------------------------------------------------ WebView
@@ -119,6 +169,32 @@ public class MainActivity extends Activity {
                     showConnect("الرابط مش صالح. اعمل Scan للـ QR الجديد من الكمبيوتر.");
                 }
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // The PC's /logout page clears its cookie on the way here;
+                // forget the saved link too so the app shows Scan next time.
+                if (url != null && url.contains("/logout")) {
+                    prefs.edit().remove(KEY_URL).apply();
+                    try { CookieManager.getInstance().removeAllCookies(null); } catch (Throwable ignored) { }
+                    showConnect("تم تسجيل الخروج. اعمل Scan لـ QR جديد عشان تدخل تاني.");
+                }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // The WebView's internal render process crashed (usually low
+                // memory). Rebuild cleanly instead of letting Android kill
+                // the whole app, which is the other classic "won't reopen"
+                // cause.
+                if (view != null) {
+                    ViewGroup parent = (ViewGroup) view.getParent();
+                    if (parent != null) parent.removeView(view);
+                    view.destroy();
+                }
+                recreate();
+                return true;
+            }
         });
 
         w.setWebChromeClient(new WebChromeClient() {
@@ -130,7 +206,7 @@ public class MainActivity extends Activity {
                 }
                 fileCallback = callback;
                 try {
-                    startActivityForResult(params.createIntent(), REQ_FILE);
+                    startActivityForResult(buildPickerIntent(params), REQ_FILE);
                 } catch (ActivityNotFoundException e) {
                     fileCallback = null;
                     return false;
@@ -167,6 +243,37 @@ public class MainActivity extends Activity {
             }
         });
         return w;
+    }
+
+    /** True if the web page's <input accept="..."> is asking for photos/videos
+     *  (our gallery button), as opposed to "any file" (our attach button). */
+    private static boolean wantsMedia(String[] acceptTypes) {
+        if (acceptTypes == null) return false;
+        for (String t : acceptTypes) {
+            if (t != null && (t.startsWith("image/") || t.startsWith("video/"))) return true;
+        }
+        return false;
+    }
+
+    /** For photos/videos: opens Android's built-in Photos picker, which slides
+     *  up from the bottom exactly like WhatsApp/Messenger's gallery sheet and
+     *  needs no storage permission at all. Falls back to the system "any
+     *  file" chooser otherwise, or on very old Android versions. */
+    private Intent buildPickerIntent(WebChromeClient.FileChooserParams params) {
+        if (wantsMedia(params.getAcceptTypes())) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                Intent i = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                i.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit());
+                return i;
+            }
+            Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            return i;
+        }
+        return params.createIntent();
     }
 
     // ----------------------------------------------------- connect screen
@@ -228,6 +335,17 @@ public class MainActivity extends Activity {
         go.setOnClickListener(v -> connectTo(urlField.getText().toString()));
         l.addView(go, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView reset = new TextView(this);
+        reset.setText("التطبيق واقف أو مش بيفتح صح؟ دوس هنا");
+        reset.setTextColor(Color.parseColor("#5d8cff"));
+        reset.setGravity(Gravity.CENTER);
+        reset.setPadding(0, dp(22), 0, 0);
+        reset.setOnClickListener(v -> {
+            wipeWebViewData();
+            Toast.makeText(this, "اتمسح. جرب تتصل تاني.", Toast.LENGTH_SHORT).show();
+        });
+        l.addView(reset);
         return l;
     }
 
