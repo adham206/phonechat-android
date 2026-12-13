@@ -5,12 +5,14 @@ import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -38,7 +40,11 @@ import android.widget.Toast;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 
+import androidx.core.content.FileProvider;
+
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
 import java.net.URLDecoder;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -52,6 +58,10 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
 
     private static final int REQ_FILE = 4001;
+    private static final int REQ_GALLERY = 4002;
+    private static final int REQ_CAMERA_PHOTO = 4003;
+    private static final int REQ_CAMERA_VIDEO = 4004;
+    private static final int REQ_VOICE = 4005;
     private static final String PREFS = "phonechat";
     private static final String KEY_URL = "url";
     private static final String KEY_RECOVERING = "recovering_once";
@@ -63,6 +73,13 @@ public class MainActivity extends Activity {
     private TextView message;
     private EditText urlField;
     private ValueCallback<Uri[]> fileCallback;
+
+    // state for the native gallery/camera/voice bridge: which chat message
+    // the upload belongs to, set right before we launch each picker/activity
+    private String pendingCid;
+    private String pendingSender;
+    private Uri cameraPhotoUri;
+    private Uri cameraVideoUri;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -138,6 +155,7 @@ public class MainActivity extends Activity {
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
+        w.addJavascriptInterface(new WebAppInterface(), "Native");
 
         w.setWebViewClient(new WebViewClient() {
             @Override
@@ -276,6 +294,130 @@ public class MainActivity extends Activity {
         return params.createIntent();
     }
 
+    // --------------------------------------------- native gallery/camera/voice
+    /** Exposed to the chat page's JavaScript as window.Native.* . Each call
+     *  remembers which message (cid/sender) the upload belongs to, then
+     *  launches the matching native UI; the result is uploaded straight to
+     *  the PC over HTTP (bypassing the WebView file-chooser entirely), which
+     *  is what fixes "picking a photo from the gallery doesn't send it". */
+    private class WebAppInterface {
+        @android.webkit.JavascriptInterface
+        public void pickGallery(String cid, String sender) {
+            pendingCid = cid;
+            pendingSender = sender;
+            runOnUiThread(() -> {
+                Intent i = new Intent(MainActivity.this, GalleryActivity.class);
+                startActivityForResult(i, REQ_GALLERY);
+            });
+        }
+
+        @android.webkit.JavascriptInterface
+        public void openCamera(String cid, String sender) {
+            pendingCid = cid;
+            pendingSender = sender;
+            runOnUiThread(MainActivity.this::launchCameraPhoto);
+        }
+
+        @android.webkit.JavascriptInterface
+        public void openVideo(String cid, String sender) {
+            pendingCid = cid;
+            pendingSender = sender;
+            runOnUiThread(MainActivity.this::launchCameraVideo);
+        }
+
+        @android.webkit.JavascriptInterface
+        public void recordVoice(String cid, String sender) {
+            pendingCid = cid;
+            pendingSender = sender;
+            runOnUiThread(() -> {
+                Intent i = new Intent(MainActivity.this, VoiceRecordActivity.class);
+                startActivityForResult(i, REQ_VOICE);
+            });
+        }
+    }
+
+    private Uri newMediaFileUri(String dir, String prefix, String ext) {
+        File folder = getExternalFilesDir(dir);
+        if (folder != null && !folder.exists()) folder.mkdirs();
+        File f = new File(folder, prefix + System.currentTimeMillis() + ext);
+        return FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", f);
+    }
+
+    private void launchCameraPhoto() {
+        try {
+            cameraPhotoUri = newMediaFileUri(Environment.DIRECTORY_PICTURES, "IMG_", ".jpg");
+            Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            i.putExtra(MediaStore.EXTRA_OUTPUT, cameraPhotoUri);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(i, REQ_CAMERA_PHOTO);
+        } catch (Exception e) {
+            Toast.makeText(this, "مقدرتش أفتح الكاميرا", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void launchCameraVideo() {
+        try {
+            cameraVideoUri = newMediaFileUri(Environment.DIRECTORY_MOVIES, "VID_", ".mp4");
+            Intent i = new Intent(MediaStore.ACTION_VIDEO_CAPTURE);
+            i.putExtra(MediaStore.EXTRA_OUTPUT, cameraVideoUri);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(i, REQ_CAMERA_VIDEO);
+        } catch (Exception e) {
+            Toast.makeText(this, "مقدرتش أفتح الكاميرا", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** Resolves a content:// Uri's display name via OpenableColumns; falls
+     *  back to the last path segment for file:// Uris or when the resolver
+     *  has nothing. */
+    private String queryDisplayName(Uri uri, String fallback) {
+        if ("file".equals(uri.getScheme())) {
+            String last = uri.getLastPathSegment();
+            return last != null ? last : fallback;
+        }
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null && !n.isEmpty()) return n;
+                }
+            }
+        } catch (Exception ignored) { }
+        return fallback;
+    }
+
+    /** Streams a Uri's bytes to the PC's /upload endpoint using the same
+     *  auth cookie the WebView is logged in with, then lets the server's own
+     *  WebSocket broadcast put it in the chat - same as any other upload. */
+    private void uploadUri(Uri uri, String mime, String forcedName) {
+        String base = prefs.getString(KEY_URL, "");
+        if (base.isEmpty()) return;
+        String cid = pendingCid;
+        String sender = pendingSender;
+        String name = forcedName != null ? forcedName : queryDisplayName(uri, "file");
+        String cookie = CookieManager.getInstance().getCookie(base);
+        new Thread(() -> {
+            try {
+                InputStream in = "file".equals(uri.getScheme())
+                        ? new FileInputStream(uri.getPath())
+                        : getContentResolver().openInputStream(uri);
+                if (in == null) throw new Exception("couldn't open file");
+                Uploader.upload(base, cookie, in, name, mime, cid, sender, (ok, error) -> {
+                    runOnUiThread(() -> {
+                        if (!ok) {
+                            Toast.makeText(this, "فشل الإرسال" + (error != null ? ": " + error : ""),
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                });
+            } catch (Exception e) {
+                runOnUiThread(() ->
+                        Toast.makeText(this, "فشل الإرسال", Toast.LENGTH_SHORT).show());
+            }
+        }).start();
+    }
+
     // ----------------------------------------------------- connect screen
     private int dp(int v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
@@ -382,6 +524,43 @@ public class MainActivity extends Activity {
                 fileCallback.onReceiveValue(
                         WebChromeClient.FileChooserParams.parseResult(resultCode, data));
                 fileCallback = null;
+            }
+            return;
+        }
+        if (requestCode == REQ_GALLERY) {
+            if (resultCode == RESULT_OK && data != null) {
+                java.util.ArrayList<String> uris = data.getStringArrayListExtra(GalleryActivity.EXTRA_URIS);
+                java.util.ArrayList<String> mimes = data.getStringArrayListExtra(GalleryActivity.EXTRA_MIMES);
+                if (uris != null) {
+                    for (int i = 0; i < uris.size(); i++) {
+                        String mime = (mimes != null && i < mimes.size()) ? mimes.get(i) : "application/octet-stream";
+                        uploadUri(Uri.parse(uris.get(i)), mime, null);
+                    }
+                }
+            }
+            return;
+        }
+        if (requestCode == REQ_CAMERA_PHOTO) {
+            if (resultCode == RESULT_OK && cameraPhotoUri != null) {
+                uploadUri(cameraPhotoUri, "image/jpeg", null);
+            }
+            cameraPhotoUri = null;
+            return;
+        }
+        if (requestCode == REQ_CAMERA_VIDEO) {
+            if (resultCode == RESULT_OK && cameraVideoUri != null) {
+                uploadUri(cameraVideoUri, "video/mp4", null);
+            }
+            cameraVideoUri = null;
+            return;
+        }
+        if (requestCode == REQ_VOICE) {
+            if (resultCode == RESULT_OK && data != null) {
+                String path = data.getStringExtra(VoiceRecordActivity.EXTRA_PATH);
+                if (path != null) {
+                    File f = new File(path);
+                    uploadUri(Uri.fromFile(f), "audio/mp4", f.getName());
+                }
             }
             return;
         }
