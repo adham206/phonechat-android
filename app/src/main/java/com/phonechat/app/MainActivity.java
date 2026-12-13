@@ -64,6 +64,7 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA_PHOTO = 4003;
     private static final int REQ_CAMERA_VIDEO = 4004;
     private static final int REQ_VOICE = 4005;
+    private static final int REQ_CROP = 4006;
     private static final String PREFS = "phonechat";
     private static final String KEY_URL = "url";
     private static final String KEY_RECOVERING = "recovering_once";
@@ -82,6 +83,8 @@ public class MainActivity extends Activity {
     private String pendingSender;
     private Uri cameraPhotoUri;
     private Uri cameraVideoUri;
+    private String cropOriginalMime;
+    private String cropOriginalName;
 
     // true right after we write to the clipboard ourselves (because the PC
     // told us to), so the change listener below doesn't echo it straight
@@ -411,6 +414,17 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Opens the crop screen for a single photo (from the camera or a
+     *  single gallery pick); the original mime/name are remembered so
+     *  "use full photo" can upload the untouched original correctly. */
+    private void launchCrop(Uri uri, String mime, String name) {
+        cropOriginalMime = mime;
+        cropOriginalName = name;
+        Intent i = new Intent(this, CropActivity.class);
+        i.putExtra(CropActivity.EXTRA_SOURCE_URI, uri);
+        startActivityForResult(i, REQ_CROP);
+    }
+
     /** Resolves a content:// Uri's display name via OpenableColumns; falls
      *  back to the last path segment for file:// Uris or when the resolver
      *  has nothing. */
@@ -575,10 +589,18 @@ public class MainActivity extends Activity {
             if (resultCode == RESULT_OK && data != null) {
                 java.util.ArrayList<String> uris = data.getStringArrayListExtra(GalleryActivity.EXTRA_URIS);
                 java.util.ArrayList<String> mimes = data.getStringArrayListExtra(GalleryActivity.EXTRA_MIMES);
-                if (uris != null) {
-                    for (int i = 0; i < uris.size(); i++) {
-                        String mime = (mimes != null && i < mimes.size()) ? mimes.get(i) : "application/octet-stream";
-                        uploadUri(Uri.parse(uris.get(i)), mime, null);
+                if (uris != null && !uris.isEmpty()) {
+                    // a single photo gets a chance to be cropped first;
+                    // multi-select or a video uploads straight away
+                    boolean singleImage = uris.size() == 1 && mimes != null && mimes.size() == 1
+                            && mimes.get(0) != null && mimes.get(0).startsWith("image/");
+                    if (singleImage) {
+                        launchCrop(Uri.parse(uris.get(0)), mimes.get(0), null);
+                    } else {
+                        for (int i = 0; i < uris.size(); i++) {
+                            String mime = (mimes != null && i < mimes.size()) ? mimes.get(i) : "application/octet-stream";
+                            uploadUri(Uri.parse(uris.get(i)), mime, null);
+                        }
                     }
                 }
             }
@@ -586,9 +608,24 @@ public class MainActivity extends Activity {
         }
         if (requestCode == REQ_CAMERA_PHOTO) {
             if (resultCode == RESULT_OK && cameraPhotoUri != null) {
-                uploadUri(cameraPhotoUri, "image/jpeg", null);
+                launchCrop(cameraPhotoUri, "image/jpeg", null);
             }
             cameraPhotoUri = null;
+            return;
+        }
+        if (requestCode == REQ_CROP) {
+            if (resultCode == RESULT_OK && data != null) {
+                String resultUriStr = data.getStringExtra(CropActivity.EXTRA_RESULT_URI);
+                boolean cropped = data.getBooleanExtra(CropActivity.EXTRA_CROPPED, false);
+                if (resultUriStr != null) {
+                    Uri resultUri = Uri.parse(resultUriStr);
+                    if (cropped) {
+                        uploadUri(resultUri, "image/jpeg", null);
+                    } else {
+                        uploadUri(resultUri, cropOriginalMime, cropOriginalName);
+                    }
+                }
+            }
             return;
         }
         if (requestCode == REQ_CAMERA_VIDEO) {
