@@ -3,6 +3,8 @@ package com.phonechat.app;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -81,6 +83,11 @@ public class MainActivity extends Activity {
     private Uri cameraPhotoUri;
     private Uri cameraVideoUri;
 
+    // true right after we write to the clipboard ourselves (because the PC
+    // told us to), so the change listener below doesn't echo it straight
+    // back out as if the user had copied something new.
+    private boolean ignoreNextClipboardChange = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -111,6 +118,7 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         web = buildWebView();
+        watchClipboard();
         connect = buildConnectScreen();
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -334,6 +342,42 @@ public class MainActivity extends Activity {
                 startActivityForResult(i, REQ_VOICE);
             });
         }
+
+        /** The PC sent us an updated clipboard value - write it into this
+         *  phone's clipboard. Guarded so our own change listener doesn't
+         *  immediately bounce it straight back to the PC. */
+        @android.webkit.JavascriptInterface
+        public void setClipboard(String text) {
+            runOnUiThread(() -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    ignoreNextClipboardChange = true;
+                    cm.setPrimaryClip(ClipData.newPlainText("PhoneChat", text));
+                } catch (Exception ignored) { }
+            });
+        }
+    }
+
+    /** Notifies the chat page (window.onNativeClipboard) whenever this
+     *  phone's clipboard changes, so it can forward it to the PC - but only
+     *  while clipboard sync is actually turned on, which the web page
+     *  itself decides (it just ignores the callback otherwise). */
+    private void watchClipboard() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.addPrimaryClipChangedListener(() -> {
+                if (ignoreNextClipboardChange) { ignoreNextClipboardChange = false; return; }
+                try {
+                    ClipData clip = cm.getPrimaryClip();
+                    if (clip == null || clip.getItemCount() == 0) return;
+                    CharSequence t = clip.getItemAt(0).coerceToText(this);
+                    if (t == null || t.length() == 0) return;
+                    String js = "if(window.onNativeClipboard) window.onNativeClipboard("
+                            + org.json.JSONObject.quote(t.toString()) + ")";
+                    web.evaluateJavascript(js, null);
+                } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
     }
 
     private Uri newMediaFileUri(String dir, String prefix, String ext) {
