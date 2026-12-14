@@ -79,7 +79,7 @@ public class CropActivity extends Activity {
         crop.setOnClickListener(v -> cropAndSend());
         LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        half2.marginStart = dp(10);
+        half2.setMarginStart(dp(10));
         row.addView(useFull, half);
         row.addView(crop, half2);
         root.addView(row);
