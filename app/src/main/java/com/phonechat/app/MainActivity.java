@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
@@ -42,6 +43,8 @@ import android.widget.Toast;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 
 import java.io.File;
@@ -58,6 +61,10 @@ import java.util.regex.Pattern;
  * - file picking and downloads are wired to Android
  */
 public class MainActivity extends Activity {
+
+    // read by ConnectionService to decide whether to pop a notification for
+    // a new message (skipped while the chat is actually on screen)
+    public static volatile boolean isForeground = false;
 
     private static final int REQ_FILE = 4001;
     private static final int REQ_GALLERY = 4002;
@@ -206,6 +213,7 @@ public class MainActivity extends Activity {
                 if (url != null && url.contains("/logout")) {
                     prefs.edit().remove(KEY_URL).apply();
                     try { CookieManager.getInstance().removeAllCookies(null); } catch (Throwable ignored) { }
+                    try { stopService(new Intent(MainActivity.this, ConnectionService.class)); } catch (Exception ignored) { }
                     showConnect("تم تسجيل الخروج. اعمل Scan لـ QR جديد عشان تدخل تاني.");
                 }
             }
@@ -572,6 +580,29 @@ public class MainActivity extends Activity {
     private void open(String url) {
         connect.setVisibility(View.GONE);
         web.loadUrl(url);
+        ensureNotificationPermission();
+        ensureConnectionService();
+    }
+
+    /** Lets the background connection service keep notifying about new
+     *  messages once this phone is actually connected to a PC. Harmless to
+     *  call repeatedly - the service just restarts/keeps running. */
+    private void ensureConnectionService() {
+        try {
+            Intent i = new Intent(this, ConnectionService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        } catch (Exception ignored) {
+            // some OEMs restrict background/foreground service starts - the
+            // app still works fine without background notifications
+        }
+    }
+
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 9001);
+        }
     }
 
     // ------------------------------------------------------------ results
@@ -666,6 +697,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        isForeground = false;
         CookieManager.getInstance().flush();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        isForeground = true;
     }
 }
